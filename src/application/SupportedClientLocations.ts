@@ -1,4 +1,4 @@
-import { isEnoentError } from "./ClientConfigPath.js";
+import { isAbsentClientConfigPath, isEnoentError } from "./ClientConfigPath.js";
 import type {
   ClientRegistrationConnectionProfile,
   NativeStdioIncompatibility,
@@ -120,15 +120,17 @@ export const piProjectSettings = (
 
 /** Native cwd-relative candidates in load order. This provides no write authority. */
 export const clientProjectConfigurationPaths = (
-  client: Pick<SetupClient, "format">,
+  client: Pick<SetupClient, "format" | "name">,
   projectDirectory: string,
   platform: NodeJS.Platform,
-): readonly string[] => {
-  if (!isQualifiedCallerPath(projectDirectory, platform)) return [];
+): Result<readonly string[], ClientPathFailure> => {
+  if (!isQualifiedCallerPath(projectDirectory, platform)) return ok([]);
   const paths = platform === "win32" ? win32 : posix;
+  if (client.name === "devin")
+    return devinProjectConfigurationPaths(projectDirectory, paths);
   if (client.format === "pi")
-    return [paths.join(projectDirectory, ".pi", "mcp.json")];
-  if (client.format !== "opencode") return [];
+    return ok([paths.join(projectDirectory, ".pi", "mcp.json")]);
+  if (client.format !== "opencode") return ok([]);
   const directories: string[] = [];
   let current = projectDirectory;
   for (;;) {
@@ -140,14 +142,59 @@ export const clientProjectConfigurationPaths = (
   directories.reverse();
   const names = ["opencode.json", "opencode.jsonc"];
   // OpenCode loads all direct files before visiting any nested .opencode directory.
-  return [
+  return ok([
     ...directories.flatMap((directory) =>
       names.map((name) => paths.join(directory, name)),
     ),
     ...directories.flatMap((directory) =>
       names.map((name) => paths.join(directory, ".opencode", name)),
     ),
-  ];
+  ]);
+};
+
+/**
+ * Devin loads `.devin/mcp_config.json` and then `.devin/mcp_config.local.json`
+ * above the user file, walking from the working directory up to the project
+ * root (the nearest `.git` or `.jj`). A nested directory outranks its ancestors.
+ * Within a directory the local file outranks the shared one. Outside a
+ * project only the working directory itself is read.
+ */
+const devinProjectConfigurationPaths = (
+  projectDirectory: string,
+  paths: typeof posix,
+): Result<readonly string[], ClientPathFailure> => {
+  const directories = [projectDirectory];
+  let current = projectDirectory;
+  let rooted = false;
+  for (;;) {
+    for (const marker of [".git", ".jj"]) {
+      const path = paths.join(current, marker);
+      try {
+        lstatSync(path);
+        rooted = true;
+        break;
+      } catch (cause: unknown) {
+        if (!isAbsentClientConfigPath(cause))
+          return err({
+            path,
+            message: `Devin's project boundary at ${path} could not be inspected: ${errorMessage(cause)}`,
+          });
+      }
+    }
+    if (rooted) break;
+    const parent = paths.dirname(current);
+    if (parent === current) break;
+    current = parent;
+    directories.push(current);
+  }
+  const ordered = rooted ? directories.reverse() : [projectDirectory];
+  return ok(
+    ordered.flatMap((directory) =>
+      ["mcp_config.json", "mcp_config.local.json"].map((name) =>
+        paths.join(directory, ".devin", name),
+      ),
+    ),
+  );
 };
 
 export const copilotDirectory = ({ home, env }: ClientPathContext): string =>
