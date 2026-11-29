@@ -118,6 +118,52 @@ export const piProjectSettings = (
   };
 };
 
+/** Amp's settings file names, in the user and workspace directories alike. */
+const AMP_SETTINGS_FILES = ["settings.json", "settings.jsonc"] as const;
+
+/** A path whose existence cannot be ruled out counts as present. */
+const mayExist = (path: string): boolean => {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (cause: unknown) {
+    return !isEnoentError(cause);
+  }
+};
+
+/**
+ * Amp reads only the nearest `.amp/settings.json` or `.amp/settings.jsonc`,
+ * searching from the working directory up to the repository root, or only the
+ * working directory outside a Git repository. Without a workspace file, the
+ * working directory's candidates are returned so a write can create one there.
+ */
+const ampWorkspaceSettingsPaths = (
+  projectDirectory: string,
+  paths: typeof posix,
+): readonly string[] => {
+  const candidates = (directory: string) =>
+    AMP_SETTINGS_FILES.map((name) => paths.join(directory, ".amp", name)) as [
+      string,
+      string,
+    ];
+  const selected = (directory: string) => {
+    const candidatesForDirectory = candidates(directory);
+    return [candidatesForDirectory.find(mayExist) ?? candidatesForDirectory[0]];
+  };
+  // The nearest file counts only once the walk reaches a repository root.
+  let nearest: string | undefined;
+  let current = projectDirectory;
+  for (;;) {
+    if (nearest === undefined && candidates(current).some(mayExist))
+      nearest = current;
+    if (mayExist(paths.join(current, ".git")))
+      return selected(nearest ?? projectDirectory);
+    const parent = paths.dirname(current);
+    if (parent === current) return selected(projectDirectory);
+    current = parent;
+  }
+};
+
 /** Native cwd-relative candidates in load order. This provides no write authority. */
 export const clientProjectConfigurationPaths = (
   client: Pick<SetupClient, "format">,
@@ -128,6 +174,8 @@ export const clientProjectConfigurationPaths = (
   const paths = platform === "win32" ? win32 : posix;
   if (client.format === "pi")
     return [paths.join(projectDirectory, ".pi", "mcp.json")];
+  if (client.format === "amp")
+    return ampWorkspaceSettingsPaths(projectDirectory, paths);
   if (client.format !== "opencode") return [];
   const directories: string[] = [];
   let current = projectDirectory;
@@ -218,14 +266,7 @@ export const existingOpenCodeConfigPath = (
         ? [explicitPath]
         : openCodeDirectoryConfigPaths(opencodeDirectory(context));
   return (
-    [...candidates].reverse().find((path) => {
-      try {
-        lstatSync(path);
-        return true;
-      } catch (cause: unknown) {
-        return !isEnoentError(cause);
-      }
-    }) ??
+    [...candidates].reverse().find(mayExist) ??
     resolve(
       overrideDirectory !== undefined
         ? join(overrideDirectory, "opencode.json")
@@ -484,9 +525,7 @@ export const ampLocation = ({
   home,
 }: ClientPathContext): Result<ClientLocation, ClientPathFailure> => {
   const directory = join(home, ".config", "amp");
-  const candidates = ["settings.json", "settings.jsonc"].map((name) =>
-    join(directory, name),
-  );
+  const candidates = AMP_SETTINGS_FILES.map((name) => join(directory, name));
   const present: string[] = [];
   for (const candidate of candidates) {
     try {

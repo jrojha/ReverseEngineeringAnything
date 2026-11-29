@@ -598,6 +598,14 @@ export const hasProjectRegistrationContribution = ({
 }: EffectiveClientRegistrationConfiguration): boolean =>
   declarations.some(({ source }) => source.scope === "project");
 
+/** Formats whose effective registration includes native project layers. */
+type ProjectConfigurationFormat = "opencode" | "pi" | "amp";
+
+const isProjectConfigurationFormat = (
+  format: SetupClient["format"],
+): format is ProjectConfigurationFormat =>
+  format === "opencode" || format === "pi" || format === "amp";
+
 export interface ProjectConfigurationReadOptions {
   readonly projectDirectory: string;
   /** The registration transaction must still select a native project source. */
@@ -624,10 +632,7 @@ export const readEffectiveClientRegistrationConfiguration = async (
 ): Promise<
   Result<EffectiveClientRegistrationConfiguration, ClientConfigurationFileError>
 > => {
-  if (
-    project === undefined ||
-    (client.format !== "opencode" && client.format !== "pi")
-  )
+  if (project === undefined || !isProjectConfigurationFormat(client.format))
     return readEffectiveUserConfiguration(client, resources, platform);
   if (client.configPathError !== undefined)
     return readEffectiveUserConfiguration(client, resources, platform);
@@ -890,7 +895,7 @@ export const readEffectiveClientRegistrationConfiguration = async (
 /** Resolve the native merge for a single set of parsed layers. */
 const projectRegistration = (
   sources: readonly ClientConfigurationSource[],
-  format: "opencode" | "pi",
+  format: ProjectConfigurationFormat,
   platform: NodeJS.Platform,
 ): Result<
   {
@@ -912,14 +917,16 @@ const projectRegistration = (
       ? ok({ document: withPiOverride(sources, active), active })
       : override;
   }
+  // Pi and Amp select one whole server definition per name; only OpenCode
+  // overlays fields across layers.
   const document =
-    format === "pi"
-      ? replacedServerConfiguration(sources)
-      : mergeClientConfigurationDocuments(sources, platform);
+    format === "opencode"
+      ? mergeClientConfigurationDocuments(sources, platform)
+      : replacedServerConfiguration(sources);
   return ok({
     active: activeDeclarations(
       declarations,
-      format === "pi" || clientServerRowsReplace(document?.dialect),
+      format !== "opencode" || clientServerRowsReplace(document?.dialect),
     ),
     document,
   });
