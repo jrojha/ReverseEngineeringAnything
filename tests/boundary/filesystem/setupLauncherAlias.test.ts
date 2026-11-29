@@ -15,10 +15,35 @@ import {
   currentClientRegistrationCommand,
   classifyClientRegistrationCommand,
   registrationRuntimePath,
+  transientClientLauncherPaths,
 } from "../../../src/application/ClientRegistrationIdentity.js";
 import { readClientRegistrationInspections } from "../../../src/application/ClientRegistrationStatus.js";
 import { javaScriptRuntime } from "../../../src/domain/runtimeVersion.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+
+/** A same-file alias outside a version manager, so nvm-hosted runners stay durable. */
+const durableNodeOnPath = async (
+  root: string,
+  path: string,
+): Promise<{ PATH: string; runtime: string }> => {
+  const runtime = javaScriptRuntime(process.versions).id;
+  const direct = registrationRuntimePath(
+    process.execPath,
+    runtime,
+    { PATH: "" },
+    "linux",
+  );
+  if (direct !== undefined) return { PATH: path, runtime: process.execPath };
+  const bin = join(root, "durable-node");
+  await mkdir(bin, { recursive: true });
+  const alias = join(bin, runtime);
+  await symlink(process.execPath, alias).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    },
+  );
+  return { PATH: `${bin}:${path}`, runtime: alias };
+};
 
 it.skipIf(process.platform === "win32")(
   "registers a same-file PATH launcher whose manager-owned alias survives a version switch",
@@ -43,12 +68,13 @@ it.skipIf(process.platform === "win32")(
     await symlink(old, latest, "dir");
     const unstable = join(latest, scriptWithin("old"));
     const alias = join(latest, "bin", "rea");
+    const durable = await durableNodeOnPath(root, join(latest, "bin"));
     const command = currentClientRegistrationCommand({
       platform: "linux",
       entrypointPath: unstable,
-      environment: { PATH: join(latest, "bin") },
+      environment: { PATH: durable.PATH },
     });
-    expect(command).toEqual([process.execPath, alias, "mcp"]);
+    expect(command).toEqual([durable.runtime, alias, "mcp"]);
     expect(classifyClientRegistrationCommand(command, unstable)).toBe("owned");
     await rm(latest);
     await symlink(next, latest, "dir");
@@ -117,13 +143,14 @@ it.skipIf(process.platform === "win32")(
     const entrypoint = join(directory, "rea");
     await writeFile(script, "// installed REA script\n");
     await symlink(script, entrypoint);
+    const durable = await durableNodeOnPath(root, directory);
     const command = () =>
       currentClientRegistrationCommand({
         platform: "linux",
         entrypointPath: entrypoint,
-        environment: { FNM_MULTISHELL_PATH: directory, PATH: directory },
+        environment: { FNM_MULTISHELL_PATH: directory, PATH: durable.PATH },
       });
-    expect(command()).toEqual([process.execPath, script, "mcp"]);
+    expect(command()).toEqual([durable.runtime, script, "mcp"]);
 
     await rm(entrypoint);
     await writeFile(
@@ -157,7 +184,9 @@ it.skipIf(process.platform === "win32")(
         { PATH: `${foreign}:${missing}:relative` },
         "linux",
       ),
-    ).toBe(process.execPath);
+    ).toBe(
+      registrationRuntimePath(process.execPath, runtime, { PATH: "" }, "linux"),
+    );
     expect(
       registrationRuntimePath(
         process.execPath,
@@ -208,7 +237,9 @@ it.skipIf(process.platform === "win32")(
         },
         process.platform,
       ),
-    ).toBe(process.execPath);
+    ).toBe(
+      registrationRuntimePath(process.execPath, runtime, { PATH: "" }, "linux"),
+    );
   },
 );
 
@@ -262,6 +293,114 @@ it.skipIf(process.platform === "win32")(
 );
 
 it.skipIf(process.platform === "win32")(
+  "keeps a same-file runtime alias outside a versioned Homebrew Cellar path",
+  async () => {
+    const root = await createTestTempDirectory("rea-cellar-runtime-");
+    const selected = join(root, "Cellar", "node", "22.1.0", "bin", "node");
+    const alias = join(root, "opt", "node", "bin", "node");
+    await mkdir(dirname(selected), { recursive: true });
+    await mkdir(dirname(alias), { recursive: true });
+    await writeFile(selected, "runtime", { mode: 0o700 });
+    await symlink(selected, alias);
+    expect(
+      registrationRuntimePath(selected, "node", { PATH: "" }, "linux"),
+    ).toBeUndefined();
+    expect(
+      registrationRuntimePath(
+        selected,
+        "node",
+        { PATH: dirname(alias) },
+        "linux",
+      ),
+    ).toBe(alias);
+  },
+);
+
+it("treats version-manager and package-cache launcher spellings as transient", () => {
+  const command = (runtime: string) =>
+    transientClientLauncherPaths([runtime, "rea.mjs", "mcp"], {}, "win32");
+  expect(
+    command(
+      "C:\\Users\\a\\AppData\\Roaming\\nvm\\versions\\node\\v22\\node.exe",
+    ),
+  ).toEqual([
+    "C:\\Users\\a\\AppData\\Roaming\\nvm\\versions\\node\\v22\\node.exe",
+  ]);
+  expect(
+    command("C:\\Users\\a\\.volta\\tools\\image\\node\\22.1.0\\node.exe"),
+  ).toEqual(["C:\\Users\\a\\.volta\\tools\\image\\node\\22.1.0\\node.exe"]);
+  expect(
+    command("C:\\Users\\a\\AppData\\Roaming\\nvm\\v22.1.0\\node.exe"),
+  ).toEqual(["C:\\Users\\a\\AppData\\Roaming\\nvm\\v22.1.0\\node.exe"]);
+  expect(
+    registrationRuntimePath(
+      "/home/alice/.nvm/versions/node/v22.1.0/bin/node",
+      "node",
+      {},
+      "linux",
+    ),
+  ).toBeUndefined();
+  expect(
+    registrationRuntimePath(
+      "C:\\Users\\a\\AppData\\Roaming\\nvm\\v22.1.0\\node.exe",
+      "node",
+      {},
+      "win32",
+    ),
+  ).toBeUndefined();
+  expect(
+    registrationRuntimePath("C:\\node\\node.exe", "node", {}, "win32"),
+  ).toBe("C:\\node\\node.exe");
+  expect(
+    registrationRuntimePath(
+      "C:\\Users\\a\\AppData\\Local\\pnpm-cache\\dlx\\hash\\node.exe",
+      "node",
+      {},
+      "win32",
+    ),
+  ).toBeUndefined();
+  expect(
+    registrationRuntimePath(
+      "C:\\Users\\a\\AppData\\Local\\Volta\\tools\\image\\node\\22.1.0\\node.exe",
+      "node",
+      {},
+      "win32",
+    ),
+  ).toBeUndefined();
+  expect(
+    registrationRuntimePath(
+      "/home/alice/.local/share/mise/installs/node/22.1.0/bin/node",
+      "node",
+      {},
+      "linux",
+    ),
+  ).toBeUndefined();
+  expect(
+    registrationRuntimePath(
+      "/home/alice/.local/share/mise/installs/node/latest/bin/node",
+      "node",
+      {},
+      "linux",
+    ),
+  ).toBe("/home/alice/.local/share/mise/installs/node/latest/bin/node");
+  expect(
+    registrationRuntimePath(
+      "/opt/homebrew/Cellar/node/22.1.0/bin/node",
+      "node",
+      {},
+      "linux",
+    ),
+  ).toBeUndefined();
+  expect(
+    transientClientLauncherPaths(
+      ["/tmp/cache/_npx/abc/node", "/tmp/pnpm/dlx/hash/node", "mcp"],
+      {},
+      "linux",
+    ),
+  ).toEqual(["/tmp/cache/_npx/abc/node", "/tmp/pnpm/dlx/hash/node"]);
+});
+
+it.skipIf(process.platform === "win32")(
   "keeps selected entrypoint when PATH aliases are foreign, unresolved, unexecutable or relative",
   async () => {
     const root = await createTestTempDirectory("rea-unproven-launcher-alias-");
@@ -278,20 +417,25 @@ it.skipIf(process.platform === "win32")(
     const selected = join(root, "unexecutable.mjs");
     await writeFile(selected, "selected", { mode: 0o600 });
     await symlink(selected, join(unexecutable, "rea"));
+    const foreignPath = await durableNodeOnPath(
+      root,
+      `${foreign}:${missing}:relative`,
+    );
+    const unexecutablePath = await durableNodeOnPath(root, unexecutable);
     expect(
       currentClientRegistrationCommand({
         platform: "linux",
         entrypointPath: entrypoint,
-        environment: { PATH: `${foreign}:${missing}:relative` },
+        environment: { PATH: foreignPath.PATH },
       }),
-    ).toEqual([process.execPath, entrypoint, "mcp"]);
+    ).toEqual([foreignPath.runtime, entrypoint, "mcp"]);
     expect(
       currentClientRegistrationCommand({
         platform: "linux",
         entrypointPath: selected,
-        environment: { PATH: unexecutable },
+        environment: { PATH: unexecutablePath.PATH },
       }),
-    ).toEqual([process.execPath, selected, "mcp"]);
+    ).toEqual([unexecutablePath.runtime, selected, "mcp"]);
     expect(
       currentClientRegistrationCommand({
         platform: "win32",
