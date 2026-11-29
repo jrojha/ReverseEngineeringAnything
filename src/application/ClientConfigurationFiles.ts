@@ -1,4 +1,7 @@
-import { clientProjectConfigurationPaths } from "./SupportedClientLocations.js";
+import {
+  clientProjectConfigurationPaths,
+  isSharedClientProjectConfigurationPath,
+} from "./SupportedClientLocations.js";
 import { err, ok, type Result } from "../domain/result.js";
 import { RegularFileCleanupFailure } from "../filesystem/OwnedRegularFile.js";
 import { readRegularFileText } from "../process/RegularFileRead.js";
@@ -17,6 +20,7 @@ import {
   ClientRegistrationEnvironmentShapeError,
   clientRegistrationEnvironment,
 } from "./ClientRegistrationEnvironment.js";
+import { parseClientRegistrationPolicy } from "./ClientRegistration.js";
 import type { ArtifactResourceScope } from "../resources/index.js";
 import { ConfigurationError } from "../domain/configurationErrors.js";
 import { mergeEnvironmentOverrides } from "../process/snapshotEnvironment.js";
@@ -638,8 +642,21 @@ const supportsProjectConfigurationWalk = (
 ): boolean =>
   client.format === "opencode" ||
   client.format === "pi" ||
+  client.format === "copilot_cli" ||
   client.format === "mastracode" ||
   client.name === "antigravity";
+
+const isSelectedLocalCopilotSource = (
+  path: string,
+  projectDirectory: string,
+  platform: NodeJS.Platform,
+): boolean => {
+  const paths = platform === "win32" ? win32 : posix;
+  return (
+    path === paths.join(projectDirectory, ".mcp.json") ||
+    path === paths.join(projectDirectory, ".github", "mcp.json")
+  );
+};
 
 /** Read actual user layers, with a project view only when a directory is expressly supplied. */
 export const readEffectiveClientRegistrationConfiguration = async (
@@ -697,9 +714,12 @@ export const readEffectiveClientRegistrationConfiguration = async (
   const layers = paths.value.filter(
     // Mastra Code also reuses a user file at its project precedence when
     // the current directory is home or a project path resolves to that file.
+    // Copilot likewise opens a project symlink to its user file at that
+    // project position, so the alias occurrence replays below.
     ({ userPath }) =>
       userPath === undefined ||
       client.format === "mastracode" ||
+      client.format === "copilot_cli" ||
       userOverrides.has(userPath),
   );
   const userAliasPaths = new Map(
@@ -743,6 +763,38 @@ export const readEffectiveClientRegistrationConfiguration = async (
     }
   if (layers.length === 0 && userAliasPaths.size === 0)
     return readEffectiveUserConfiguration(client, resources, platform);
+
+  if (
+    client.format === "copilot_cli" &&
+    layers.length > 0 &&
+    project.mode !== "ownership"
+  ) {
+    const trust = await readCopilotProjectTrust(
+      client.configPath,
+      project.projectDirectory,
+      platform,
+      resources,
+    );
+    if (!trust.ok) return trust;
+    if (!trust.value) {
+      if (target !== undefined)
+        return err({
+          kind: "unreadable",
+          path: target.path,
+          scope: "project",
+          detail:
+            "Copilot CLI skips MCP configuration from this workspace until its folder is trusted.",
+        });
+      const user = await readEffectiveUserConfiguration(
+        client,
+        resources,
+        platform,
+      );
+      return user.ok
+        ? ok(projectViewOfUserRegistration(user.value, "untrusted"))
+        : user;
+    }
+  }
 
   if (client.format === "pi" && layers.length > 0) {
     const trust = await isPiProjectTrusted(
@@ -790,9 +842,46 @@ export const readEffectiveClientRegistrationConfiguration = async (
   for (const { path, userPath } of layers) {
     if (userPath !== undefined) {
       // Preserve this occurrence in native order while retaining the user
-      // file's parsed snapshot and ownership.
+      // file's ownership. Copilot reads the alias with its project
+      // dialect, so parse that view (bare maps included) and apply the
+      // same load checks ordinary project rows get.
       const source = userByPath.get(userPath);
-      if (source !== undefined) sources.push(source);
+      if (source === undefined) continue;
+      if (client.format !== "copilot_cli") {
+        sources.push(source);
+        continue;
+      }
+      const parsed = await readConfigurationFile(
+        path,
+        client.projectFormat ?? client.format,
+        resources,
+      );
+      if (!parsed.ok) {
+        // Keep cleanup ownership with the failed read; a malformed alias
+        // document simply does not replay at this occurrence.
+        if (
+          parsed.error.kind === "malformed" &&
+          parsed.error.cleanupFailure === undefined
+        )
+          continue;
+        return err({ ...parsed.error, scope: "project" });
+      }
+      if (parsed.value === undefined) continue;
+      const occurrence: ClientConfigurationSource = {
+        ...parsed.value,
+        ...(project.mode === "ownership"
+          ? {}
+          : {
+              servers: Object.fromEntries(
+                Object.entries(parsed.value.servers).filter(([, entry]) =>
+                  copilotProjectServerLoads(entry, client),
+                ),
+              ),
+            }),
+        sourcePath: userPath,
+        scope: "user",
+      };
+      sources.push(occurrence);
       continue;
     }
     let source = projectSources.get(path);
@@ -800,13 +889,41 @@ export const readEffectiveClientRegistrationConfiguration = async (
       const original = candidates.get(path)?.original;
       const configuration =
         original === undefined
-          ? await readConfigurationFile(path, client.format, resources)
+          ? await readConfigurationFile(
+              path,
+              client.projectFormat ?? client.format,
+              resources,
+            )
           : ok(original);
-      if (!configuration.ok)
+      if (!configuration.ok) {
+        if (
+          client.format === "copilot_cli" &&
+          configuration.error.kind === "malformed" &&
+          configuration.error.cleanupFailure === undefined &&
+          !(
+            project.mode === "ownership" &&
+            isSelectedLocalCopilotSource(
+              path,
+              project.projectDirectory,
+              platform,
+            )
+          )
+        )
+          continue;
         return err({ ...configuration.error, scope: "project" });
+      }
       if (configuration.value !== undefined)
         source = {
           ...configuration.value,
+          ...(client.format !== "copilot_cli" || project.mode === "ownership"
+            ? {}
+            : {
+                servers: Object.fromEntries(
+                  Object.entries(configuration.value.servers).filter(
+                    ([, entry]) => copilotProjectServerLoads(entry, client),
+                  ),
+                ),
+              }),
           sourcePath: path,
           scope: "project",
         };
@@ -821,33 +938,65 @@ export const readEffectiveClientRegistrationConfiguration = async (
 
   const original = projectRegistration(sources, client, platform);
   if (!original.ok) return original;
+  const candidateSources =
+    candidates.size === 0
+      ? sources
+      : sources.map((source) => {
+          if (source.scope !== "project" || source.sourcePath === undefined)
+            return source;
+          const candidate = candidates.get(source.sourcePath)?.replacement;
+          return candidate === undefined ? source : { ...source, ...candidate };
+        });
   const proposed =
     candidates.size === 0
       ? original
-      : projectRegistration(
-          sources.map((source) => {
-            if (source.scope !== "project" || source.sourcePath === undefined)
-              return source;
-            const candidate = candidates.get(source.sourcePath)?.replacement;
-            return candidate === undefined
-              ? source
-              : { ...source, ...candidate };
-          }),
+      : projectRegistration(candidateSources, client, platform);
+  if (!proposed.ok) return proposed;
+  const rawActive = proposed.value.active;
+  const loadValidCopilotSources = (
+    layers: readonly ClientConfigurationSource[],
+  ): readonly ClientConfigurationSource[] =>
+    // Copilot skips load-invalid rows at every position, user files
+    // included; raw snapshots stay untouched for ownership.
+    layers.map((source) => ({
+      ...source,
+      servers: Object.fromEntries(
+        Object.entries(source.servers).filter(([, entry]) =>
+          copilotProjectServerLoads(entry, client),
+        ),
+      ),
+    }));
+  const effectiveProposed =
+    client.format === "copilot_cli" && project.mode === "ownership"
+      ? projectRegistration(
+          loadValidCopilotSources(candidateSources),
           client,
           platform,
-        );
-  if (!proposed.ok) return proposed;
-  const { active, document } = proposed.value;
+        )
+      : proposed;
+  if (!effectiveProposed.ok) return effectiveProposed;
+  const { active, document } = effectiveProposed.value;
   const last = active.at(-1);
-  const baseline = original.value.document;
+  // Recompute the original precedence from load-valid rows: filtering the
+  // collapsed raw active list cannot reveal a lower declaration hidden
+  // behind a load-invalid owned row.
+  const effectiveOriginal =
+    client.format === "copilot_cli" && project.mode === "ownership"
+      ? projectRegistration(loadValidCopilotSources(sources), client, platform)
+      : original;
+  if (!effectiveOriginal.ok) return effectiveOriginal;
+  const baseline = effectiveOriginal.value.document;
+  const loadValidActive = active;
+  const loadValidOriginalActive = effectiveOriginal.value.active;
+  const loadValidLast = loadValidActive.at(-1);
   const preservesOriginalRegistration =
     candidates.size > 0 &&
     baseline !== undefined &&
     document !== undefined &&
-    last !== undefined &&
+    loadValidLast !== undefined &&
     baseline.dialect === document.dialect &&
-    original.value.active.at(-1)?.source.sourcePath ===
-      last.source.sourcePath &&
+    loadValidOriginalActive.at(-1)?.source.sourcePath ===
+      loadValidLast.source.sourcePath &&
     clientConfigurationValuesEqual(
       effectiveClientServer(baseline, PRODUCT_IDENTITY.mcpServerKey),
       effectiveClientServer(document, PRODUCT_IDENTITY.mcpServerKey),
@@ -871,7 +1020,7 @@ export const readEffectiveClientRegistrationConfiguration = async (
   }
 
   const projectFacts = {
-    declarations: active,
+    declarations: rawActive,
     projectInspection: "evaluated" as const,
     ...(project.mode === "ownership"
       ? {
@@ -1139,6 +1288,134 @@ const presentProjectSources = async (
       const source = project.get(path);
       return source === undefined ? [] : [source];
     }),
+  );
+};
+
+/** A bare Copilot map can establish applicability independently of sibling files. */
+export const readCopilotBareProjectEvidence = async (
+  client: SetupClient,
+  paths: readonly string[],
+  platform: NodeJS.Platform,
+  resources: ArtifactResourceScope | undefined,
+): Promise<Result<boolean, ClientConfigurationFileError>> => {
+  for (const path of new Set(paths)) {
+    if (!isSharedClientProjectConfigurationPath(client, path, platform))
+      continue;
+    const parsed = await readConfigurationFile(
+      path,
+      client.projectFormat ?? client.format,
+      resources,
+    );
+    if (parsed.ok && parsed.value?.serversPath.length === 0) return ok(true);
+    if (
+      !parsed.ok &&
+      (parsed.error.kind === "unreadable" ||
+        parsed.error.cleanupFailure !== undefined)
+    )
+      return parsed;
+  }
+  return ok(false);
+};
+
+/** Copilot accepts workspace servers from the configured trusted directory and its children. */
+const readCopilotProjectTrust = async (
+  userConfigPath: string,
+  directory: string,
+  platform: NodeJS.Platform,
+  resources: ArtifactResourceScope | undefined,
+): Promise<Result<boolean, ClientConfigurationFileError>> => {
+  const paths = platform === "win32" ? win32 : posix;
+  const path = paths.join(paths.dirname(userConfigPath), "config.json");
+  const text = await readConfigurationText(path, resources);
+  if (!text.ok) return err({ ...text.error, scope: "project" });
+  if (text.value === undefined) return ok(false);
+  try {
+    const settings: unknown = JSON.parse(text.value.replace(/^\uFEFF/u, ""));
+    if (!isRecord(settings)) throw new TypeError("expected a settings object");
+    const folders = settings.trustedFolders;
+    if (folders === undefined) return ok(false);
+    if (
+      !Array.isArray(folders) ||
+      folders.some((folder) => typeof folder !== "string")
+    )
+      throw new TypeError("expected trustedFolders to be a list of paths");
+    const cwd = await canonicalCallerPath(directory);
+    for (const folder of folders) {
+      if (
+        typeof folder !== "string" ||
+        !isQualifiedCallerPath(folder, platform)
+      )
+        continue;
+      const root = await canonicalCallerPath(folder);
+      const relative = paths.relative(root, cwd);
+      if (
+        relative === "" ||
+        (!paths.isAbsolute(relative) &&
+          relative !== ".." &&
+          !relative.startsWith(`..${paths.sep}`))
+      )
+        return ok(true);
+    }
+    return ok(false);
+  } catch (cause: unknown) {
+    return err({
+      kind: "unreadable",
+      path,
+      scope: "project",
+      detail: `Copilot CLI workspace trust could not be established from ${path}: ${errorMessage(cause)}`,
+    });
+  }
+};
+
+/**
+ * Parse one native Copilot project row. Copilot skips rows it cannot load,
+ * so precedence may only trust a row whose shared policy and transport
+ * fields all parse in Copilot's own format.
+ */
+const copilotProjectServerLoads = (
+  entry: unknown,
+  client: SetupClient,
+): boolean => {
+  if (!isRecord(entry)) return false;
+  const stringRecord = (value: unknown): boolean =>
+    isRecord(value) &&
+    Object.values(value).every((item) => typeof item === "string");
+  // Shared policy binds both transports.
+  if (
+    entry.tools !== undefined &&
+    (!Array.isArray(entry.tools) ||
+      entry.tools.some((tool: unknown) => typeof tool !== "string"))
+  )
+    return false;
+  if (
+    (entry.enabled !== undefined && typeof entry.enabled !== "boolean") ||
+    (entry.disabled !== undefined && typeof entry.disabled !== "boolean")
+  )
+    return false;
+  if (
+    entry.type === "http" ||
+    entry.type === "sse" ||
+    (entry.type === undefined && entry.url !== undefined)
+  )
+    return (
+      typeof entry.url === "string" &&
+      entry.url.length > 0 &&
+      (entry.headers === undefined || stringRecord(entry.headers))
+    );
+  if (
+    entry.type !== undefined &&
+    entry.type !== "local" &&
+    entry.type !== "stdio"
+  )
+    return false;
+  return (
+    typeof entry.command === "string" &&
+    entry.command.length > 0 &&
+    (entry.args === undefined ||
+      (Array.isArray(entry.args) &&
+        entry.args.every((arg: unknown) => typeof arg === "string"))) &&
+    (entry.env === undefined || stringRecord(entry.env)) &&
+    parseClientRegistrationPolicy(entry, client).ok
   );
 };
 

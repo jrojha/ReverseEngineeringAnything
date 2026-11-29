@@ -185,7 +185,7 @@ const CLIENT_CONFIGURATION_READERS = {
   kilo: JSONC_READER,
   // Copilot CLI and fx load strict JSON; admitted JSONC is rewritten.
   copilot_cli: STRICT_JSON_REPAIRED_READER,
-  copilot_cli_project: STRICT_JSON_REPAIRED_READER,
+  copilot_cli_project: JSONC_READER,
   fx: STRICT_JSON_REPAIRED_READER,
   // Claude Code loads `.claude.json` with strict JSON.parse after a UTF-8 BOM,
   // so comments and trailing commas it rejects must not be admitted as JSONC.
@@ -362,7 +362,7 @@ const readClientDocument = (
         'Copilot CLI reads mcpServers or a bare server map, not the VS Code "servers" wrapper. Select --agent vscode for that document.',
       );
     const entries = Object.values(document);
-    if (entries.length > 0 && entries.every(serverLike))
+    if (entries.length > 0 && entries.some(serverLike))
       return {
         document,
         ...(requiresRewrite === undefined ? {} : { requiresRewrite }),

@@ -8,6 +8,7 @@ import {
   readQwenMcpSettings,
 } from "./QwenMcpSettings.js";
 import {
+  clientProjectConfigurationEvidencePaths,
   clientProjectConfigurationPaths,
   type ProjectRootLookupFailure,
 } from "./SupportedClientLocations.js";
@@ -18,6 +19,7 @@ import {
   hasProjectRegistrationContribution,
   inlineRegistrationOrigins,
   readConfigurationFile,
+  readCopilotBareProjectEvidence,
   readEffectiveClientRegistrationConfiguration,
   resolveClientProjectConfiguration,
   type ClientRegistrationScope,
@@ -253,6 +255,7 @@ export const readClientRegistrationInspections = async (
       ownership: options.evidence === "ownership",
       projectDirectory: project?.projectDirectory,
       platform: options.platform,
+      resources: options.resources,
     });
     if (!presence.ok) {
       record({
@@ -1112,6 +1115,7 @@ const clientEvidencePresent = async (
     readonly ownership: boolean;
     readonly projectDirectory: string | undefined;
     readonly platform: NodeJS.Platform;
+    readonly resources: ArtifactResourceScope | undefined;
   },
 ): Promise<
   Result<
@@ -1128,23 +1132,23 @@ const clientEvidencePresent = async (
   // parsed evidence on its own, even when none of the client's folders exist.
   if (inlineRegistrationOrigins(client).length > 0) return ok(true);
   const qwen = client.qwenMcpSettings;
-  const projectPaths =
+  const evidencePaths =
     evidence.projectDirectory === undefined
       ? ok([])
-      : clientProjectConfigurationPaths(
+      : clientProjectConfigurationEvidencePaths(
           client,
           evidence.projectDirectory,
           evidence.platform,
           "discovery",
         );
-  if (!projectPaths.ok) return projectPaths;
+  if (!evidencePaths.ok) return evidencePaths;
   const discoveryPaths = new Set(client.discoveryPaths ?? []);
   const paths = [
     // Only the registration file can hold what REA wrote.
     ...(client.registrationApplicability === true
       ? [client.configPath, ...(client.configPaths ?? [])]
       : clientEvidencePaths(client)),
-    ...projectPaths.value,
+    ...evidencePaths.value,
     // Qwen's read-only layers are evidence for readiness inspection.
     ...(qwen === undefined || evidence.ownership
       ? []
@@ -1168,6 +1172,32 @@ const clientEvidencePresent = async (
           detail: `Client configuration evidence at ${path} could not be inspected: ${errorMessage(cause)}. Check file permissions and rerun rea doctor.`,
         };
     }
+  }
+  if (
+    evidence.projectDirectory !== undefined &&
+    client.format === "copilot_cli"
+  ) {
+    const nativePaths = clientProjectConfigurationPaths(
+      client,
+      evidence.projectDirectory,
+      evidence.platform,
+    );
+    if (!nativePaths.ok) return nativePaths;
+    const bare = await readCopilotBareProjectEvidence(
+      client,
+      nativePaths.value,
+      evidence.platform,
+      evidence.resources,
+    );
+    if (!bare.ok) {
+      if (
+        evidence.resources === undefined &&
+        bare.error.cleanupFailure !== undefined
+      )
+        throw bare.error.cleanupFailure;
+      return bare;
+    }
+    if (bare.value) return bare;
   }
   return unavailable === undefined ? ok(false) : err(unavailable);
 };

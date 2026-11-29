@@ -1,6 +1,7 @@
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect } from "vitest";
+import { parseClientConfiguration } from "../../../src/application/ClientConfigurationDocument.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
 import { registrationEnvironment } from "../../support/cli/registrationEnvironment.js";
@@ -604,6 +605,383 @@ for (const { label, entry, permitsRemoval } of [
     },
   );
 }
+
+cliTest(
+  "project uninstall removes an owned Copilot CLI project registration below a malformed ancestor",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory(
+      "rea-copilot-project-uninstall-",
+    );
+    const repository = join(root, "repository");
+    const project = join(repository, "child");
+    await mkdir(join(repository, ".git"), { recursive: true });
+    await mkdir(project);
+    const malformed = join(repository, ".mcp.json");
+    await writeFile(malformed, "{");
+    const path = join(project, ".mcp.json");
+    const peer = { type: "local", command: "unrelated", args: ["mcp"] };
+    const original = await put(path, {
+      rea: {
+        type: "local",
+        command: "npx",
+        args: ["-y", "rea-agents", "mcp"],
+        tools: ["*"],
+      },
+      peer,
+    });
+    const result = await cli.run({
+      arguments: ["uninstall", "--project", project, "--json"],
+      environment: await registrationEnvironment(join(root, "home")),
+      cwd: root,
+    });
+    expect(result.exitCode, result.stdout).toBe(0);
+    expect(result.json).toMatchObject({
+      status: "complete",
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          name: "copilot_cli",
+          status: "removed",
+          configuration_path: path,
+        }),
+      ]),
+    });
+    expect(await readFile(malformed, "utf8")).toBe("{");
+    expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ peer });
+    // The project parser, not the user parser, confirms the row is gone: the
+    // user parser sees an empty server table in a bare server map either way.
+    const readback = parseClientConfiguration(
+      await readFile(path, "utf8"),
+      "copilot_cli_project",
+    );
+    if (!readback.ok) throw Error("project readback failed to parse");
+    expect(readback.value.servers).toEqual({ peer });
+    expect(await readFile(`${path}.rea.backup`, "utf8")).toBe(original);
+  },
+);
+
+for (const copilotInstalled of [false, true]) {
+  cliTest(
+    copilotInstalled
+      ? "project uninstall removes a shared .mcp.json registration when Copilot evidence exists"
+      : "project uninstall leaves a shared .mcp.json registration without Copilot evidence",
+    async ({ cli }) => {
+      const root = await createTestTempDirectory(
+        "rea-copilot-shared-project-uninstall-",
+      );
+      const home = join(root, "home");
+      const project = join(root, "repository");
+      await mkdir(join(project, ".git"), { recursive: true });
+      if (copilotInstalled)
+        await mkdir(join(home, ".copilot"), { recursive: true });
+      const path = join(project, ".mcp.json");
+      const peer = { type: "local", command: "unrelated", args: ["mcp"] };
+      const original = await put(path, {
+        mcpServers: {
+          rea: {
+            type: "local",
+            command: "npx",
+            args: ["-y", "rea-agents", "mcp"],
+            tools: ["*"],
+          },
+          peer,
+        },
+      });
+      const result = await cli.run({
+        arguments: ["uninstall", "--project", project, "--json"],
+        environment: await registrationEnvironment(home),
+        cwd: root,
+      });
+      expect(result.exitCode, result.stdout).toBe(0);
+      if (!copilotInstalled) {
+        // A shared .mcp.json may belong to another client; without
+        // Copilot-specific evidence its registration is not Copilot's to remove.
+        expect(result.json).toMatchObject({ status: "complete" });
+        expect(result.json).not.toMatchObject({
+          items: expect.arrayContaining([
+            expect.objectContaining({ name: "copilot_cli" }),
+          ]),
+        });
+        expect(await readFile(path, "utf8")).toBe(original);
+        await expect(readFile(`${path}.rea.backup`)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+        return;
+      }
+      expect(result.json).toMatchObject({
+        status: "complete",
+        items: expect.arrayContaining([
+          expect.objectContaining({
+            name: "copilot_cli",
+            status: "removed",
+            configuration_path: path,
+          }),
+        ]),
+      });
+      expect(JSON.parse(await readFile(path, "utf8"))).toEqual({
+        mcpServers: { peer },
+      });
+      expect(await readFile(`${path}.rea.backup`, "utf8")).toBe(original);
+    },
+  );
+}
+
+cliTest(
+  "project uninstall surfaces a malformed selected Copilot source",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory(
+      "rea-copilot-malformed-local-uninstall-",
+    );
+    const home = join(root, "home");
+    const project = join(root, "repository");
+    await mkdir(join(project, ".git"), { recursive: true });
+    await mkdir(join(home, ".copilot"), { recursive: true });
+    const malformed = join(project, ".github", "mcp.json");
+    await mkdir(join(project, ".github"), { recursive: true });
+    await writeFile(malformed, "{");
+    const result = await cli.run({
+      arguments: ["uninstall", "--project", project, "--json"],
+      environment: await registrationEnvironment(home),
+      cwd: root,
+    });
+    expect(result.exitCode, result.stdout).toBe(1);
+    expect(result.json).toMatchObject({
+      status: "failed",
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          name: "copilot_cli",
+          status: "failed",
+          configuration_path: malformed,
+        }),
+      ]),
+    });
+    expect(await readFile(malformed, "utf8")).toBe("{");
+  },
+);
+
+cliTest(
+  "project uninstall does not treat an invalid Copilot row as fallback",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory(
+      "rea-copilot-invalid-fallback-uninstall-",
+    );
+    const home = join(root, "home");
+    const project = join(root, "repository");
+    await mkdir(join(project, ".git"), { recursive: true });
+    const registration = {
+      type: "local",
+      command: "npx",
+      args: ["-y", "rea-agents", "mcp"],
+      tools: ["*"],
+    };
+    await put(join(home, ".copilot", "mcp-config.json"), {
+      mcpServers: {
+        rea: { type: "local", command: "foreign", args: ["mcp"] },
+      },
+    });
+    const ownedPath = join(project, ".github", "mcp.json");
+    const ownedOriginal = await put(ownedPath, {
+      mcpServers: { rea: registration },
+    });
+    await put(join(project, ".mcp.json"), {
+      mcpServers: {
+        rea: { type: "bogus", command: "other", disabled: true },
+      },
+    });
+    const result = await cli.run({
+      arguments: ["uninstall", "--project", project, "--json"],
+      environment: await registrationEnvironment(home),
+      cwd: root,
+    });
+    expect(result.exitCode, result.stdout).toBe(1);
+    expect(result.json).toMatchObject({ status: "failed" });
+    expect(await readFile(ownedPath, "utf8")).toBe(ownedOriginal);
+    await expect(readFile(`${ownedPath}.rea.backup`)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  },
+);
+
+cliTest(
+  "project uninstall ignores a load-invalid Copilot user row as fallback",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory(
+      "rea-copilot-invalid-user-uninstall-",
+    );
+    const home = join(root, "home");
+    const project = join(root, "repository");
+    await mkdir(join(project, ".git"), { recursive: true });
+    const userOriginal = await put(join(home, ".copilot", "mcp-config.json"), {
+      mcpServers: {
+        rea: {
+          type: "local",
+          command: "foreign",
+          args: ["mcp"],
+          tools: "*",
+        },
+      },
+    });
+    const ownedPath = join(project, ".github", "mcp.json");
+    await put(ownedPath, {
+      mcpServers: {
+        rea: {
+          type: "local",
+          command: "npx",
+          args: ["-y", "rea-agents", "mcp"],
+          tools: ["*"],
+        },
+      },
+    });
+    const result = await cli.run({
+      arguments: ["uninstall", "--project", project, "--json"],
+      environment: await registrationEnvironment(home),
+      cwd: root,
+    });
+    expect(result.exitCode, result.stdout).toBe(0);
+    expect(result.json).toMatchObject({ status: "complete" });
+    expect(
+      JSON.parse(await readFile(ownedPath, "utf8")).mcpServers.rea,
+    ).toBeUndefined();
+    expect(
+      await readFile(join(home, ".copilot", "mcp-config.json"), "utf8"),
+    ).toBe(userOriginal);
+  },
+);
+
+cliTest(
+  "project uninstall removes a load-invalid owned Copilot row over a foreign fallback",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory(
+      "rea-copilot-invalid-owned-uninstall-",
+    );
+    const home = join(root, "home");
+    const project = join(root, "repository");
+    await mkdir(join(project, ".git"), { recursive: true });
+    const userOriginal = await put(join(home, ".copilot", "mcp-config.json"), {
+      mcpServers: {
+        rea: { type: "local", command: "foreign", args: ["mcp"] },
+      },
+    });
+    const ownedPath = join(project, ".github", "mcp.json");
+    await put(ownedPath, {
+      mcpServers: {
+        rea: {
+          type: "local",
+          command: "npx",
+          args: ["-y", "rea-agents", "mcp"],
+          tools: "*",
+        },
+      },
+    });
+    const result = await cli.run({
+      arguments: ["uninstall", "--project", project, "--json"],
+      environment: await registrationEnvironment(home),
+      cwd: root,
+    });
+    expect(result.exitCode, result.stdout).toBe(0);
+    expect(result.json).toMatchObject({ status: "complete" });
+    expect(
+      JSON.parse(await readFile(ownedPath, "utf8")).mcpServers.rea,
+    ).toBeUndefined();
+    expect(
+      await readFile(join(home, ".copilot", "mcp-config.json"), "utf8"),
+    ).toBe(userOriginal);
+  },
+);
+
+cliTest(
+  "project uninstall ignores a dangling Copilot profile link as evidence",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory(
+      "rea-copilot-dangling-evidence-uninstall-",
+    );
+    const home = join(root, "home");
+    const project = join(root, "repository");
+    await mkdir(join(project, ".git"), { recursive: true });
+    await mkdir(home, { recursive: true });
+    await symlink(join(root, "missing-copilot"), join(home, ".copilot"));
+    const path = join(project, ".mcp.json");
+    const original = await put(path, {
+      mcpServers: {
+        rea: {
+          type: "local",
+          command: "npx",
+          args: ["-y", "rea-agents", "mcp"],
+          tools: ["*"],
+        },
+      },
+    });
+    const result = await cli.run({
+      arguments: ["uninstall", "--project", project, "--json"],
+      environment: await registrationEnvironment(home),
+      cwd: root,
+    });
+    expect(result.exitCode, result.stdout).toBe(0);
+    expect(result.json).toMatchObject({ status: "complete" });
+    expect(result.json).not.toMatchObject({
+      items: expect.arrayContaining([
+        expect.objectContaining({ name: "copilot_cli" }),
+      ]),
+    });
+    expect(await readFile(path, "utf8")).toBe(original);
+  },
+);
+
+cliTest(
+  "project uninstall uses repository-root Copilot evidence for a selected child",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory(
+      "rea-copilot-child-project-uninstall-",
+    );
+    const home = join(root, "home");
+    const repository = join(root, "repository");
+    const child = join(repository, "packages", "child");
+    await mkdir(join(repository, ".git"), { recursive: true });
+    await mkdir(child, { recursive: true });
+    const peer = { type: "local", command: "unrelated", args: ["mcp"] };
+    const rootPath = join(repository, ".github", "mcp.json");
+    const rootOriginal = await put(rootPath, {
+      mcpServers: { peer },
+    });
+    const childPath = join(child, ".mcp.json");
+    const childOriginal = await put(childPath, {
+      mcpServers: {
+        rea: {
+          type: "local",
+          command: "npx",
+          args: ["-y", "rea-agents", "mcp"],
+          tools: ["*"],
+        },
+        peer,
+      },
+    });
+    const result = await cli.run({
+      arguments: ["uninstall", "--project", child, "--json"],
+      environment: await registrationEnvironment(home),
+      cwd: root,
+    });
+    expect(result.exitCode, result.stdout).toBe(0);
+    expect(result.json).toMatchObject({
+      status: "complete",
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          name: "copilot_cli",
+          status: "removed",
+          configuration_path: childPath,
+        }),
+      ]),
+    });
+    expect(JSON.parse(await readFile(childPath, "utf8"))).toEqual({
+      mcpServers: { peer },
+    });
+    expect(await readFile(`${childPath}.rea.backup`, "utf8")).toBe(
+      childOriginal,
+    );
+    expect(await readFile(rootPath, "utf8")).toBe(rootOriginal);
+    await expect(readFile(`${rootPath}.rea.backup`)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  },
+);
 
 cliTest(
   "project uninstall removes an owned Antigravity workspace registration from .agents/mcp_config.json",

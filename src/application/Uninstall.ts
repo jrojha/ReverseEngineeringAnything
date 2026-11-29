@@ -19,7 +19,10 @@ import {
   purgeSelectedData,
   removeManagedSkills,
 } from "./UninstallDataAndSkills.js";
-import { clientProjectConfigurationPaths } from "./SupportedClientLocations.js";
+import {
+  clientProjectConfigurationPaths,
+  isSharedClientProjectConfigurationPath,
+} from "./SupportedClientLocations.js";
 import { HOST_PLATFORM } from "../platform/HostPlatform.js";
 import { appendCallerPath } from "../filesystem/callerPath.js";
 import {
@@ -34,6 +37,7 @@ import {
   clientServerPath,
   effectiveClientServer,
   type ClientConfigurationDocument,
+  type ClientConfigurationFormat,
 } from "./ClientConfigurationDocument.js";
 import { err, ok, type Result } from "../domain/result.js";
 import { ConfigurationError } from "../domain/configurationErrors.js";
@@ -53,6 +57,7 @@ import { withinLexicalDirectory } from "../filesystem/cacheDirectory.js";
 import { ClientConfigurationPublication } from "./ClientConfigurationPublication.js";
 import {
   effectiveClientConfiguration,
+  readCopilotBareProjectEvidence,
   readEffectiveClientRegistrationConfiguration,
   type ClientConfigurationSource,
 } from "./ClientConfigurationFiles.js";
@@ -82,6 +87,7 @@ import {
 } from "../resources/index.js";
 import {
   appDataRedirection,
+  clientEvidencePaths,
   clientOwnershipEvidencePaths,
   clientSharedRegistrationPaths,
   manualRegistrationRemediation,
@@ -1038,6 +1044,8 @@ const readClientConfiguration = async (
    * client reads it, without the write target's ownership check.
    */
   access: "write_target" | "read_only" = "write_target",
+  /** Project documents can use a different dialect than the user document. */
+  format: ClientConfigurationFormat | undefined = client.format,
 ): Promise<ClientConfigurationRead> => {
   const applicabilityUnverified =
     client.applicability === "unverified" && !ownershipEstablished;
@@ -1053,7 +1061,6 @@ const readClientConfiguration = async (
     );
   if (client.configPathError !== undefined)
     return configurationFailure(client.configPathError);
-  const { format } = client;
   if (format === "unsupported")
     return itemRead(
       item(
@@ -1171,15 +1178,17 @@ const resolveProjectUninstallClients = async (
       reportIssue(paths.error.path, paths.error.detail);
       continue;
     }
+    const nativePaths = paths.value;
     const localPaths = new Set(
-      paths.value.filter((path) =>
+      nativePaths.filter((path) =>
         withinLexicalDirectory(path, directory, platform),
       ),
     );
     // An unresolved candidate must reach the configuration owner; only a
     // definitively absent file supplies no write target.
+    const localPathList = [...localPaths];
     const exists = await Promise.all(
-      [...localPaths].map(async (path) => {
+      localPathList.map(async (path) => {
         try {
           await lstat(path);
           return true;
@@ -1189,6 +1198,38 @@ const resolveProjectUninstallClients = async (
       }),
     );
     if (!exists.includes(true)) continue;
+    // A shared project file does not establish applicability: another client
+    // may own it. Product-specific evidence anywhere in the native load
+    // order (the client's own paths, or a project path only this client
+    // loads, including ancestors of the selected directory) makes its
+    // shared local sources this client's to remove; writes stay local. A
+    // shared source in this client's own project dialect is admitted below
+    // on its parsed facts.
+    const applicable =
+      userClient.format !== "copilot_cli" ||
+      (
+        await Promise.all(
+          [
+            ...nativePaths.filter(
+              (path) =>
+                !isSharedClientProjectConfigurationPath(
+                  userClient,
+                  path,
+                  platform,
+                ),
+            ),
+            ...clientEvidencePaths(userClient),
+          ].map(async (path) => {
+            try {
+              const stats = await lstat(path);
+              if (stats.isSymbolicLink()) await realpath(path);
+              return true;
+            } catch (cause: unknown) {
+              return !isAbsentClientConfigPath(cause);
+            }
+          }),
+        )
+      ).includes(true);
     const observed = await readEffectiveClientRegistrationConfiguration(
       userClient,
       resources,
@@ -1196,6 +1237,19 @@ const resolveProjectUninstallClients = async (
       { projectDirectory: directory, mode: "ownership" },
     );
     if (!observed.ok) {
+      if (!applicable) {
+        const bare = await readCopilotBareProjectEvidence(
+          userClient,
+          nativePaths,
+          platform,
+          resources,
+        );
+        if (!bare.ok) {
+          reportIssue(bare.error.path, bare.error.detail);
+          continue;
+        }
+        if (!bare.value) continue;
+      }
       reportIssue(observed.error.path, observed.error.detail);
       continue;
     }
@@ -1216,6 +1270,13 @@ const resolveProjectUninstallClients = async (
         `The selected project configuration at ${path} aliases user configuration. No change was made.`,
       );
     }
+    // A bare source anywhere in the native order is this client's dialect
+    // evidence, even when the selected local source is wrapped.
+    const sourceApplicable =
+      applicable ||
+      (configuration.projectSources ?? []).some(
+        ({ serversPath }) => serversPath.length === 0,
+      );
     const plan: ProjectUninstallPlan = {
       directory,
       userClient,
@@ -1224,6 +1285,15 @@ const resolveProjectUninstallClients = async (
     for (const source of configuration.projectSources ?? []) {
       const path = source.sourcePath;
       if (!localPaths.has(path) || !registrationPresent(source)) continue;
+      // A shared source is this client's only with applicability evidence or
+      // in its own bare project dialect (an empty server-table path), which
+      // the clients sharing the file do not write.
+      if (
+        !sourceApplicable &&
+        isSharedClientProjectConfigurationPath(userClient, path, platform) &&
+        source.serversPath.length !== 0
+      )
+        continue;
       const client = { ...userClient, configPath: path };
       selected.push(client);
       const prepared = await prepareProjectRemoval(
@@ -1260,6 +1330,8 @@ const prepareProjectRemoval = async (
     fileSystem,
     resources,
     false,
+    "write_target",
+    client.projectFormat,
   );
   if (read.kind === "item") return err(read.item);
   const removal = clientRegistrationRemoval(read.parsed, read.original, client);
@@ -1432,6 +1504,8 @@ const verifyProjectRemoval = async (
             fileSystem,
             resources,
             false,
+            "write_target",
+            planned.client.projectFormat,
           );
     if (
       read.kind !== "configuration" ||
@@ -1497,11 +1571,20 @@ const removeClient = async (
   preflightOwned = false,
   project?: ProjectUninstallPlan,
 ): Promise<UninstallItem> => {
+  // One selected format owns the whole removal: reading, serialization, and
+  // readback must agree, or a project dialect the user parser cannot see
+  // would verify as removed while its row remains.
+  const format =
+    project === undefined
+      ? client.format
+      : (client.projectFormat ?? client.format);
   const read = await readClientConfiguration(
     client,
     fileSystem,
     resources,
     preflightOwned,
+    "write_target",
+    format,
   );
   if (read.kind === "item")
     return project === undefined || read.item.status === "failed"
@@ -1558,7 +1641,7 @@ const removeClient = async (
   ];
   const serialized = serializeClientConfiguration(
     candidate.document,
-    client.format,
+    format,
     original,
     editedPaths,
     // clientRegistrationRemoval admitted only names whose repeats REA owns.
@@ -1610,7 +1693,7 @@ const removeClient = async (
     try {
       const text = await fileSystem.readText(publication.path);
       await publication.assertCurrent(text);
-      const parsed = parseClientConfiguration(text, client.format);
+      const parsed = parseClientConfiguration(text, format);
       if (parsed.ok) {
         const readback = parsed.value;
         if (

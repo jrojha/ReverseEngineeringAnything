@@ -169,6 +169,44 @@ export const clientProjectConfigurationPaths = (
   const paths = platform === "win32" ? win32 : posix;
   if (client.format === "pi")
     return ok([paths.join(projectDirectory, ".pi", "mcp.json")]);
+  if (client.format === "copilot_cli") {
+    // Copilot CLI loads `.mcp.json` and `.github/mcp.json` from the working
+    // directory up to the repository root; closer definitions win, and
+    // `.mcp.json` beats `.github/mcp.json` within one directory. Outside a
+    // Git repository only the working directory itself is read.
+    const directories = [projectDirectory];
+    let current = projectDirectory;
+    let rooted = false;
+    for (;;) {
+      const marker = paths.join(current, ".git");
+      try {
+        lstatSync(marker);
+        rooted = true;
+        break;
+      } catch (cause: unknown) {
+        if (!isEnoentError(cause))
+          return err({
+            kind: "unknown_project_root",
+            scope: "project",
+            path: marker,
+            detail: `Copilot CLI's repository root could not be established because ${marker} could not be inspected: ${errorMessage(cause)}.`,
+          });
+        // No repository marker here; keep walking toward the root.
+      }
+      const parent = paths.dirname(current);
+      if (parent === current) break;
+      current = parent;
+      directories.push(current);
+    }
+    return ok(
+      (rooted ? directories.reverse() : [projectDirectory]).flatMap(
+        (directory) => [
+          paths.join(directory, ".github", "mcp.json"),
+          paths.join(directory, ".mcp.json"),
+        ],
+      ),
+    );
+  }
   if (client.name === "antigravity") {
     const directories = antigravityProjectDirectories(projectDirectory, paths);
     return directories.ok
@@ -207,6 +245,45 @@ export const clientProjectConfigurationPaths = (
       names.map((name) => paths.join(directory, ".opencode", name)),
     ),
   ]);
+};
+
+/**
+ * A project file another client also loads. Its presence alone does not
+ * establish this client's applicability; it is read in native order once
+ * applicability is established by product-specific evidence.
+ */
+export const isSharedClientProjectConfigurationPath = (
+  client: Pick<SetupClient, "format">,
+  path: string,
+  platform: NodeJS.Platform,
+): boolean => {
+  const paths = platform === "win32" ? win32 : posix;
+  return (
+    client.format === "copilot_cli" && paths.basename(path) === ".mcp.json"
+  );
+};
+
+/** Project paths whose presence establishes this client's applicability. */
+export const clientProjectConfigurationEvidencePaths = (
+  client: Pick<SetupClient, "name" | "format">,
+  projectDirectory: string,
+  platform: NodeJS.Platform,
+  purpose: "registration" | "discovery" | "uninstall" = "registration",
+): Result<readonly string[], ProjectRootLookupFailure> => {
+  const paths = clientProjectConfigurationPaths(
+    client,
+    projectDirectory,
+    platform,
+    purpose,
+  );
+  return paths.ok
+    ? ok(
+        paths.value.filter(
+          (path) =>
+            !isSharedClientProjectConfigurationPath(client, path, platform),
+        ),
+      )
+    : paths;
 };
 
 export const copilotDirectory = ({ home, env }: ClientPathContext): string =>
