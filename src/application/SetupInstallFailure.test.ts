@@ -107,6 +107,74 @@ describe("Linux package-manager setup failure projection", () => {
     expect(excerpt).toContain("output truncated");
     expect(excerpt?.length).toBeLessThanOrEqual(400);
   });
+
+  it("names a delivered completion window and tells the user to inspect before retrying", () => {
+    const result = setupInstallFailure("authorization_or_package_manager", {
+      packageFailure: {
+        command:
+          "pkexec /usr/bin/timeout --signal=TERM --kill-after=5s 900s apt-get install -y hopper",
+        exitCode: 124,
+        stdout: "",
+        stderr: "locked",
+        outputTruncated: false,
+        completionWindow: { timeoutMs: 900_000, signalDelivered: true },
+      },
+    });
+    if (result.status !== "failed") throw new Error("expected failure");
+    expect(result.remediation).toContain(
+      "REA stopped the package-manager transaction after 15 minutes.",
+    );
+    expect(result.remediation).toContain(
+      "Inspect the package state and repair it before retrying",
+    );
+    expect(result.remediation).toContain("exit 124");
+  });
+
+  it("says a privileged transaction may still be running when the stop was not delivered", () => {
+    const result = setupInstallFailure("authorization_or_package_manager", {
+      packageFailure: {
+        command:
+          "pkexec /usr/bin/timeout --signal=TERM --kill-after=5s 900s apt-get install -y hopper",
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        outputTruncated: false,
+        completionWindow: { timeoutMs: 900_000, signalDelivered: false },
+      },
+    });
+    if (result.status !== "failed") throw new Error("expected failure");
+    expect(result.remediation).toContain(
+      "The completion window of 15 minutes elapsed and the privileged process could not be signalled.",
+    );
+    expect(result.remediation).toContain("It may still be running.");
+  });
+
+  it("keeps the completion window beside a caller cancellation", () => {
+    const result = setupInstallFailure("cancelled", {
+      packageFailure: {
+        command:
+          "pkexec /usr/bin/timeout --signal=TERM --kill-after=5s 900s apt-get install -y hopper",
+        exitCode: 124,
+        stdout: "",
+        stderr: "timed out",
+        outputTruncated: false,
+        completionWindow: { timeoutMs: 900_000, signalDelivered: true },
+      },
+    });
+    if (result.status !== "failed") throw new Error("expected failure");
+    expect(result.code).toBe("setup_cancelled");
+    expect(result.remediation).toContain(
+      "REA stopped the package-manager transaction after 15 minutes.",
+    );
+    expect(result.remediation).toContain(
+      "pkexec /usr/bin/timeout --signal=TERM --kill-after=5s 900s apt-get install -y hopper",
+    );
+    expect(result.remediation).toContain("exit 124");
+    expect(result.remediation).toContain("timed out");
+    expect(result.remediation).toContain(
+      "Setup was cancelled. Run rea doctor to inspect the current state before retrying.",
+    );
+  });
 });
 
 it.each([
