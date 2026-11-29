@@ -5,6 +5,7 @@ import {
   readClientConfigurationFiles,
   inlineRegistrationEnvironment,
   inlineRegistrationOrigins,
+  inlineCaution,
   inlineRegistrationOverride,
   clientConfigurationForWrite,
   clientWriteDialect,
@@ -242,7 +243,12 @@ const configureClientDocument = async (
     resolveProviderRequestBudget,
   );
   if (!policyEntry.ok) return desiredReadbackFailure(policyEntry.error);
-  const policy = await readClientPolicyBlock(client, parsed, policyEntry.value);
+  const policy = await readClientPolicyBlock(
+    client,
+    parsed,
+    policyEntry.value,
+    platform,
+  );
   if (!policy.ok) {
     throwCleanupFailure(policy.error);
     return { status: "failed", reason: "readback" };
@@ -663,6 +669,7 @@ const readClientRefresh = async (
     client,
     parsed,
     desired,
+    platform,
     resources,
   );
   if (!policy.ok) {
@@ -757,7 +764,7 @@ export const clientRefreshRefusal = async (
 ): Promise<ClientRefreshRefusal | undefined> => {
   const refused = (remediation: string): ClientRefreshRefusal => ({
     alignment: "refused",
-    remediation,
+    remediation: cautioned(client, remediation),
   });
   if (client.configPathError !== undefined)
     return refused(client.configPathError);
@@ -836,7 +843,7 @@ const discoveredInlineSettings = async (
   // Setting names are matched by the platform's environment identity, so a
   // Windows layer's `Java_Home` is the discovered `JAVA_HOME`.
   const declared = snapshotEnvironment(
-    inlineRegistrationEnvironment(refresh.sources),
+    inlineRegistrationEnvironment(refresh.sources, platform),
     platform,
   );
   const selected = snapshotEnvironment(providerEnvironment, platform);
@@ -891,6 +898,11 @@ export const inspectClientConfiguration = async (
     launcherEnvironment,
     resolveProviderRequestBudget,
   );
+  if (inspection.status === "invalid")
+    return {
+      ...inspection,
+      remediation: cautioned(client, inspection.remediation),
+    };
   if (inspection.status !== "create" && inspection.status !== "update")
     return inspection;
   // A change the running client would overwrite is not a persisted registration.
@@ -898,6 +910,12 @@ export const inspectClientConfiguration = async (
   return blocker === undefined
     ? inspection
     : { status: "invalid", remediation: blocker };
+};
+
+/** A refusal, with the read-only layers' caution unless it already says it. */
+const cautioned = (client: SetupClient, refusal: string): string => {
+  const caution = inlineCaution(client);
+  return refusal.includes(caution) ? refusal : `${refusal}${caution}`;
 };
 
 const inspectClientDocument = async (
@@ -979,6 +997,7 @@ const inspectClientDocument = async (
         client,
         undefined,
         desired.value,
+        platform,
       );
       if (!policy.ok) {
         throwCleanupFailure(policy.error);
@@ -1054,7 +1073,12 @@ const inspectClientDocument = async (
     );
     if (override !== undefined)
       return { status: "invalid", remediation: override };
-    const policy = await readClientPolicyBlock(client, parsed, desired.value);
+    const policy = await readClientPolicyBlock(
+      client,
+      parsed,
+      desired.value,
+      platform,
+    );
     if (!policy.ok) {
       throwCleanupFailure(policy.error);
       return {

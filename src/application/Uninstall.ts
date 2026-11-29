@@ -52,6 +52,9 @@ import { withinLexicalDirectory } from "../filesystem/cacheDirectory.js";
 
 import { ClientConfigurationPublication } from "./ClientConfigurationPublication.js";
 import {
+  inlineCaution,
+  inlineRegistrationOrigins,
+  inlineSources,
   effectiveClientConfiguration,
   readEffectiveClientRegistrationConfiguration,
   type ClientConfigurationSource,
@@ -495,7 +498,7 @@ export const systemUninstallHost = (
     client: UninstallClient,
     ownershipEstablished: boolean,
     upper?: ClientConfigurationSource,
-    inline?: ClientConfigurationSource,
+    inline: readonly ClientConfigurationSource[] = [],
   ): Promise<
     | { readonly kind: "item"; readonly item: UninstallItem }
     | { readonly kind: "entry"; readonly entry: unknown }
@@ -521,7 +524,7 @@ export const systemUninstallHost = (
     }
     if (upper !== undefined && !client.configPaths?.includes(client.configPath))
       lowerLayers.push(upper);
-    if (inline !== undefined) lowerLayers.push(inline);
+    lowerLayers.push(...inline);
     return {
       kind: "entry",
       entry: effectiveClientConfiguration(lowerLayers, undefined, platform)
@@ -546,7 +549,7 @@ export const systemUninstallHost = (
       inline === undefined
         ? undefined
         : effectiveClientConfiguration(
-            [{ ...inline.parsed, inlineOrigin: inline.origin }],
+            inlineSources(client),
             undefined,
             platform,
           )?.servers[PRODUCT_IDENTITY.mcpServerKey];
@@ -559,7 +562,7 @@ export const systemUninstallHost = (
         client,
         ownershipEstablished,
         upper,
-        { ...inline.parsed, inlineOrigin: inline.origin },
+        inlineSources(client),
       );
       if (remaining.kind === "item") return remaining.item;
       if (
@@ -575,7 +578,7 @@ export const systemUninstallHost = (
           item(
             client.name,
             "failed",
-            `${inline.origin} sets REA's enabled ${name} registration, and REA does not edit it, so the registration stays in effect after uninstall. Remove the ${PRODUCT_IDENTITY.mcpServerKey} entry from ${inline.origin}, then restart ${name}.`,
+            `${inline.origin} sets REA's enabled ${name} registration, and REA does not edit it, so the registration stays in effect after uninstall. Remove the ${PRODUCT_IDENTITY.mcpServerKey} entry from ${inline.origin}, then restart ${name}.${inlineCaution(client)}`,
           ),
         );
       }
@@ -617,6 +620,7 @@ export const systemUninstallHost = (
         platform,
         environment,
         systemPaths,
+        resources,
       );
       redirection = appDataRedirection(supported);
       if (projectDirectory !== undefined) {
@@ -822,11 +826,8 @@ export const systemUninstallHost = (
           }
           // REA never edits the inline layer, so it survives removal.
           const inline = client.inlineConfiguration;
-          if (inline !== undefined) {
-            const layer = { ...inline.parsed, inlineOrigin: inline.origin };
-            originalLayers.push(layer);
-            remainingLayers.push(layer);
-          }
+          originalLayers.push(...inlineSources(client));
+          remainingLayers.push(...inlineSources(client));
           const selected = effectiveClientConfiguration(
             originalLayers,
             undefined,
@@ -841,13 +842,21 @@ export const systemUninstallHost = (
             clientRegistrationOwnership(selected, client) === "owned"
               ? remaining !== undefined
               : !isDeepStrictEqual(selected, remaining);
+          // A read-only file that sets REA's entry keeps it after any removal.
+          const overriding =
+            inline?.path !== undefined &&
+            inlineRegistrationOrigins(client).length > 0
+              ? inline.path
+              : undefined;
           if (altersEffectiveRegistration)
             return item(
               client.name,
               "failed",
-              client.format === "opencode"
-                ? "Removing REA's registration would activate or change an unowned OpenCode registration in another configuration layer, including a possible V1 fallback; no change was made. Remove or replace that registration manually, then rerun uninstall."
-                : `Removing REA's registration would activate or change a registration that another Kilo configuration layer${inline === undefined ? "" : ` or ${inline.origin}, which REA does not edit,`} keeps in effect; no change was made. Remove or replace that registration manually, then rerun uninstall.`,
+              overriding !== undefined
+                ? `${overriding} sets REA's ${PRODUCT_IDENTITY.mcpServerKey} registration and REA does not edit it, so it stays in effect; no change was made. Remove the ${PRODUCT_IDENTITY.mcpServerKey} server from ${overriding}, then rerun uninstall.${inlineCaution(client)}`
+                : client.format === "opencode"
+                  ? "Removing REA's registration would activate or change an unowned OpenCode registration in another configuration layer, including a possible V1 fallback; no change was made. Remove or replace that registration manually, then rerun uninstall."
+                  : `Removing REA's registration would activate or change a registration that another Kilo configuration layer${inline === undefined ? "" : ` or ${inline.origin}, which REA does not edit,`} keeps in effect; no change was made. Remove or replace that registration manually, then rerun uninstall.`,
             );
         }
         // REA writes only the user layer. If the read-only lower layers alone

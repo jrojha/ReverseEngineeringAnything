@@ -25,6 +25,7 @@ import {
   readEffectiveClientRegistrationConfiguration,
   type ClientConfigurationFileError,
   type ProjectConfigurationReadOptions,
+  inlineCaution,
 } from "./ClientConfigurationFiles.js";
 import { replaceClientRegistrationLauncher } from "./ClientRegistration.js";
 import { readClientPolicyBlock } from "./GeminiClientSettings.js";
@@ -135,6 +136,7 @@ export const prepareRegistration = async (
       client.setupClient,
       parsed,
       desired.value,
+      platform,
     );
     if (!policy.ok) return configurationLayerFailure(policy.error);
     if (policy.value !== undefined)
@@ -235,7 +237,7 @@ const admitEffectiveLauncher = (
     return err(
       new ConfigurationError(
         admitted.ok
-          ? `A higher-priority configuration${overridePath === undefined ? "" : ` at ${overridePath}`} overrides the selected stdio launcher. Update that source before registering this command.`
+          ? `A higher-priority configuration${overridePath === undefined ? "" : ` at ${overridePath}`} overrides the selected stdio launcher. Update that source before registering this command.${inlineCaution(client)}`
           : admitted.error.cause.message,
         {
           ...(admitted.ok ? {} : { cause: admitted.error.cause }),
@@ -265,6 +267,17 @@ const verifyProjectLauncher = async (
 ): Promise<Result<void, ConfigurationError>> => {
   const project = client.projectConfiguration;
   if (project === undefined) return ok(undefined);
+  const policy = await readClientPolicyBlock(
+    project.userClient,
+    undefined,
+    undefined,
+    platform,
+  );
+  if (!policy.ok) return configurationLayerFailure(policy.error);
+  if (policy.value !== undefined)
+    return err(
+      new ConfigurationError(`${policy.value} No settings were written.`),
+    );
   const effective = await readEffectiveClientRegistrationConfiguration(
     project.userClient,
     undefined,
